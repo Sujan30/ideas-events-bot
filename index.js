@@ -15,6 +15,9 @@ const {
 } = process.env;
 
 const BACKFILL_DAYS = 14;
+const BACKFILL_EVERY_MS = 60 * 60 * 1000;
+// Posts already published or judged not-an-event, so hourly backfills don't resend them.
+const settled = new Set();
 
 for (const [name, value] of Object.entries({
   DISCORD_BOT_TOKEN, DISCORD_CHANNEL_ID, OPENROUTER_API_KEY, OPENROUTER_MODEL,
@@ -36,6 +39,7 @@ async function handleAnnouncement(message, sheet) {
     return;
   }
 
+  if (outcome) settled.add(message.id);
   if (outcome === 'published') {
     await message.react('✅').catch(() => {});
     log('published', 'event is in the sheet', { messageId: message.id });
@@ -44,7 +48,7 @@ async function handleAnnouncement(message, sheet) {
   }
 }
 
-// On startup, retry recent posts that never got a ✅ (e.g. the bot was down or
+// On startup and every hour, retry recent posts that never got a ✅ (e.g. the bot was down or
 // the LLM call failed), so a fix + redeploy is enough to catch up.
 async function backfill(channel, sheet) {
   const cutoff = Date.now() - BACKFILL_DAYS * 86400000;
@@ -62,7 +66,8 @@ async function backfill(channel, sheet) {
     .sort((a, b) => b.createdTimestamp - a.createdTimestamp); // newest first, so a repost wins over an older copy
   log('backfill', 'checking recent posts', { scanned: messages.size, pending: pending.length, days: BACKFILL_DAYS });
   for (const m of pending) {
-    if (await sheet.findRowNumberByMessageId(m.id)) continue;
+    if (settled.has(m.id)) continue;
+    if (await sheet.findRowNumberByMessageId(m.id)) { settled.add(m.id); continue; }
     await handleAnnouncement(m, sheet);
   }
   log('backfill', 'done');
@@ -95,7 +100,10 @@ async function main() {
       channelName: channel?.name,
       guilds: client.guilds.cache.map(g => g.name),
     });
-    if (channel) await backfill(channel, sheet);
+    if (channel) {
+      await backfill(channel, sheet);
+      setInterval(() => backfill(channel, sheet).catch(err => logError('backfill', 'failed', err)), BACKFILL_EVERY_MS);
+    }
   });
 
   client.on('warn', msg => warn('discord', msg));
