@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { Client, GatewayIntentBits, Partials } from 'discord.js';
-import { processAnnouncement } from './lib/processAnnouncement.js';
+import { processAnnouncement, looksLikeEventMessage } from './lib/processAnnouncement.js';
 import { EventSheet } from './lib/sheets.js';
 import { log, warn, logError } from './lib/log.js';
 
@@ -13,6 +13,8 @@ const {
   GOOGLE_SHEET_ID,
   GOOGLE_SHEET_NAME,
 } = process.env;
+
+const BACKFILL_DAYS = 14;
 
 for (const [name, value] of Object.entries({
   DISCORD_BOT_TOKEN, DISCORD_CHANNEL_ID, OPENROUTER_API_KEY, OPENROUTER_MODEL,
@@ -42,6 +44,30 @@ async function handleAnnouncement(message, sheet) {
   }
 }
 
+// On startup, retry recent posts that never got a ✅ (e.g. the bot was down or
+// the LLM call failed), so a fix + redeploy is enough to catch up.
+async function backfill(channel, sheet) {
+  const cutoff = Date.now() - BACKFILL_DAYS * 86400000;
+  let messages;
+  try {
+    messages = await channel.messages.fetch({ limit: 50 });
+  } catch (err) {
+    logError('backfill', 'could not fetch recent messages', err);
+    return;
+  }
+  const pending = [...messages.values()]
+    .filter(m => !m.author.bot && m.createdTimestamp >= cutoff)
+    .filter(m => looksLikeEventMessage(m.content?.trim() || ''))
+    .filter(m => !m.reactions.cache.get('✅')?.me)
+    .sort((a, b) => b.createdTimestamp - a.createdTimestamp); // newest first, so a repost wins over an older copy
+  log('backfill', 'checking recent posts', { scanned: messages.size, pending: pending.length, days: BACKFILL_DAYS });
+  for (const m of pending) {
+    if (await sheet.findRowNumberByMessageId(m.id)) continue;
+    await handleAnnouncement(m, sheet);
+  }
+  log('backfill', 'done');
+}
+
 async function main() {
   log('startup', 'config', {
     channelId: DISCORD_CHANNEL_ID,
@@ -62,13 +88,14 @@ async function main() {
     partials: [Partials.Message, Partials.Channel],
   });
 
-  client.once('clientReady', () => {
+  client.once('clientReady', async () => {
     log('discord', `logged in as ${client.user.tag}`, { watchingChannel: DISCORD_CHANNEL_ID });
     const channel = client.channels.cache.get(DISCORD_CHANNEL_ID);
     log('discord', channel ? 'watched channel is visible' : 'WATCHED CHANNEL NOT VISIBLE TO BOT (check channel id / permissions)', {
       channelName: channel?.name,
       guilds: client.guilds.cache.map(g => g.name),
     });
+    if (channel) await backfill(channel, sheet);
   });
 
   client.on('warn', msg => warn('discord', msg));
